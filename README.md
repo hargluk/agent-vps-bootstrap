@@ -2,11 +2,11 @@
 
 Bootstrap scripts for AI-agent users on Linux VPS: SSH key provisioning + least-privilege permissions.
 
-Два скрипта для быстрого разворачивания ИИ-агента на VPS:
+Два независимых скрипта. Каждый ставится и запускается **на своей машине**:
 
 | Скрипт | Где запускать | Что делает |
 |---|---|---|
-| **`ssh-key-provision`** | Локальная машина (Linux) | Интерактивно выпускает SSH-ключи с суффиксом хоста и добавляет `Host`-алиас в `~/.ssh/config` |
+| **`ssh-key-provision`** | Локальный ПК (откуда выпускаются ключи) | Интерактивно выпускает SSH-ключи с суффиксом хоста и добавляет `Host`-алиас в `~/.ssh/config` |
 | **`agent-permissions`** | VPS (от `root`) | Интерактивно настраивает пользователя-агента: группы, `sudoers.d`, SSH-ключи |
 
 ## Требования
@@ -15,27 +15,43 @@ Bootstrap scripts for AI-agent users on Linux VPS: SSH key provisioning + least-
 - `ssh-key-provision` — от `root` или от владельца ключа
 - `agent-permissions` — только от `root` на VPS
 
-## Установка (через PATH)
+---
 
-Один раз на каждой машине, где скрипты будут использоваться:
+## Установка `ssh-key-provision` (на локальном ПК)
 
 ```bash
 git clone --depth 1 https://github.com/hargluk/agent-vps-bootstrap.git /tmp/agent-vps-bootstrap
 sudo install -m 755 /tmp/agent-vps-bootstrap/ssh-key-provision.sh /usr/local/bin/ssh-key-provision
-sudo install -m 755 /tmp/agent-vps-bootstrap/agent-permissions.sh  /usr/local/bin/agent-permissions
 rm -rf /tmp/agent-vps-bootstrap
 ```
 
-После установки скрипты доступны как обычные команды:
+После установки:
 
 ```bash
 sudo ssh-key-provision
+```
+
+---
+
+## Установка `agent-permissions` (на VPS, от `root`)
+
+```bash
+git clone --depth 1 https://github.com/hargluk/agent-vps-bootstrap.git /tmp/agent-vps-bootstrap
+sudo install -m 755 /tmp/agent-vps-bootstrap/agent-permissions.sh /usr/local/bin/agent-permissions
+rm -rf /tmp/agent-vps-bootstrap
+```
+
+После установки:
+
+```bash
 sudo agent-permissions
 ```
 
+---
+
 ## Сценарий для нового VPS
 
-**На VPS (от `root`, через консоль провайдера):**
+**Шаг 1 — на VPS (от `root`, через консоль провайдера):**
 
 ```bash
 git clone --depth 1 https://github.com/hargluk/agent-vps-bootstrap.git /tmp/agent-vps-bootstrap
@@ -45,7 +61,9 @@ rm -rf /tmp/agent-vps-bootstrap
 sudo agent-permissions
 ```
 
-**На локальной машине:**
+Создайте пользователя-агента, при желании добавьте публичный ключ (пункт меню «Добавить SSH-ключ») или сделайте это позже через `ssh-copy-id`.
+
+**Шаг 2 — на локальном ПК:**
 
 ```bash
 git clone --depth 1 https://github.com/hargluk/agent-vps-bootstrap.git /tmp/agent-vps-bootstrap
@@ -63,9 +81,9 @@ ssh <agent_user>-<vps_host>
 
 ---
 
-## `ssh-key-provision`
+## `ssh-key-provision` (локальный ПК)
 
-Интерактивный выпуск SSH-ключей на локальной машине.
+Интерактивный выпуск SSH-ключей.
 
 ### Запуск
 
@@ -132,9 +150,9 @@ sudo ssh-key-provision
 
 ---
 
-## `agent-permissions`
+## `agent-permissions` (VPS, от `root`)
 
-Интерактивное меню для настройки пользователя-агента на VPS. **Запускается только от `root`** (через `sudo`). Ничего не делает автоматически — все действия выполняются по выбору из меню.
+Интерактивное меню для настройки пользователя-агента. Ничего не делает автоматически — все действия выполняются по выбору из меню.
 
 ### Запуск
 
@@ -143,8 +161,6 @@ sudo agent-permissions
 ```
 
 ### Пункты меню
-
-Скрипт предлагает выбрать действие:
 
 1. **Создать/настроить пользователя и группы** — создаёт пользователя (если его нет) через `adduser --disabled-password`, добавляет в группы `adm`, `systemd-journal`, `users` (если они существуют в системе).
 2. **Добавить SSH-ключ** — добавляет публичный ключ в `~/.ssh/authorized_keys` указанного пользователя.
@@ -184,9 +200,9 @@ sudoers-правила работают сразу, но чтение journald �
 
 ---
 
-## Если `--deploy` не сработал (нет парольного доступа)
+## Если `--deploy` не сработал (нет парольного доступа к VPS)
 
-На локальной машине посмотрите публичный ключ:
+На локальном ПК посмотрите публичный ключ:
 
 ```bash
 cat /home/localuser/.ssh/id_ed25519_agentuser_203.0.113.10.pub
@@ -220,7 +236,7 @@ chmod go-w /home/agentuser
 sudo sshd -T | grep -E "pubkeyauthentication|authorizedkeysfile|allowusers|denyusers"
 ```
 
-На локальной машине:
+На локальном ПК:
 
 ```bash
 ssh -vvv agentuser-203.0.113.10
@@ -232,16 +248,15 @@ ssh -vvv agentuser-203.0.113.10
 ssh-keygen -R 203.0.113.10
 ```
 
-### `ssh-key-provision: command not found`
+### `command not found`
 
-Установка не в PATH. Проверьте:
+Проверьте, что установили именно тот скрипт, который нужен на этой машине:
 
 ```bash
-ls -l /usr/local/bin/ssh-key-provision
+ls -l /usr/local/bin/ssh-key-provision   # должен быть на локальном ПК
+ls -l /usr/local/bin/agent-permissions   # должен быть на VPS
 echo "$PATH" | tr ':' '\n' | grep /usr/local/bin
 ```
-
-Переустановите: `sudo install -m 755 ...`.
 
 ### `agent-permissions` не запускается
 

@@ -315,16 +315,18 @@ do_secure_env() {
     echo "Обработано файлов: $count"
 }
 
-# 12. Quick install — только sudoers-правила (без user, без SSH, без journald/docker)
+# 12. Quick install — только sudoers-правила
 do_quick_all() {
     ask_user || return 1
-    echo "Установлю sudoers для: logs, nginx (если есть), fail2ban (если есть), ufw (если есть), docker logs (если есть)."
+    echo "Установлю sudoers для: logs, nginx (если есть), fail2ban (если есть), ufw (если есть), docker logs (если есть), crontab, authorized-keys."
     confirm "Продолжить?" || return 1
-    do_sudoers_logs
-    do_sudoers_nginx     || true
-    do_sudoers_fail2ban  || true
-    do_sudoers_ufw       || true
-    do_sudoers_docker_logs || true
+    do_sudoers_logs            || true
+    do_sudoers_nginx           || true
+    do_sudoers_fail2ban        || true
+    do_sudoers_ufw             || true
+    do_sudoers_docker_logs     || true
+    do_sudoers_crontab         || true
+    do_authorized_keys         || true
 }
 
 # 13. Показать текущее состояние
@@ -362,6 +364,47 @@ do_show() {
     echo
     echo "=== journald disk usage ==="
     journalctl --disk-usage || true
+    echo
+    echo "=== authorized-keys-show (если установлен) ==="
+    if [[ -x /usr/local/bin/authorized-keys-show ]]; then
+        /usr/local/bin/authorized-keys-show 2>&1 | head -n 40 || true
+    else
+        echo "  (не установлен)"
+    fi
+}
+
+# 14. sudoers: crontab -l -u * (чтение crontab всех пользователей)
+do_sudoers_crontab() {
+    ask_user || return 1
+    local c; c=$(command -v crontab || true)
+    if [[ -z "$c" ]]; then
+        echo "crontab не найден (пакет cron не установлен?)."
+        return 1
+    fi
+    echo "Разрешаю: $c -l, $c -l -u * (только чтение, без -e/-r/-i)."
+    write_sudoers "${USERNAME}-crontab" \
+"$USERNAME ALL=(root) NOPASSWD: $c -l
+$USERNAME ALL=(root) NOPASSWD: $c -l -u *"
+}
+
+# 15. sudoers + обёртка: authorized-keys-show
+do_authorized_keys() {
+    ask_user || return 1
+    local script="/usr/local/bin/authorized-keys-show"
+    cat > "$script" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+    [ -f "$f" ] || continue
+    echo "=== $f ==="
+    cat "$f"
+    echo
+done
+EOF
+    chmod 755 "$script"
+    echo "Установлен: $script"
+    write_sudoers "${USERNAME}-authorized-keys" \
+"$USERNAME ALL=(root) NOPASSWD: $script"
 }
 
 # ---------- main ----------
@@ -392,8 +435,10 @@ while true; do
     echo "  9)  Docker → journald (правка /etc/docker/daemon.json)"
     echo " 10)  journald limits (SystemMaxUse / MaxRetentionSec)"
     echo " 11)  Защита .env (chmod 600 root:root)"
-    echo " 12)  Быстрый набор: sudoers 3–7 (без user, SSH, journald)"
+    echo " 12)  Быстрый набор: sudoers 3–7, 14, 15 (без user, SSH, journald)"
     echo " 13)  Показать текущее состояние"
+    echo " 14)  sudoers: crontab -l -u * (чтение crontab всех пользователей)"
+    echo " 15)  sudoers + обёртка: authorized-keys-show (все authorized_keys)"
     echo "  0)  Выход"
     echo
     read -rp "Выбор: " choice
@@ -412,6 +457,8 @@ while true; do
         11) do_secure_env ;;
         12) do_quick_all ;;
         13) do_show ;;
+        14) do_sudoers_crontab ;;
+        15) do_authorized_keys ;;
         0)  echo "Выход."; exit 0 ;;
         *)  echo "Неверный выбор."; sleep 1; continue ;;
     esac

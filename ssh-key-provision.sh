@@ -17,6 +17,32 @@
 #   - alias для ~/.ssh/config
 set -euo pipefail
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    cat <<'EOF'
+ssh-key-provision — интерактивный выпуск SSH-ключей
+
+Запуск:
+  sudo ssh-key-provision
+
+Скрипт спрашивает:
+  - локального пользователя (владельца ключа)
+  - пользователя на удалённом сервере
+  - адрес/хост удалённого сервера
+  - SSH-порт
+  - типы ключей (ed25519,rsa,ecdsa)
+  - комментарий
+  - passphrase
+  - публикацию .pub через ssh-copy-id
+  - alias для ~/.ssh/config
+
+Всегда:
+  - имя ключа с суффиксом _<HOST>
+  - запись Host <alias> в ~/.ssh/config
+  - вывод содержимого .pub в конце (для ручного копирования)
+EOF
+    exit 0
+fi
+
 die()  { echo "ERROR: $*" >&2; exit 1; }
 log()  { echo "==> $*"; }
 warn() { echo "WARN: $*" >&2; }
@@ -225,6 +251,9 @@ echo "════════════════════════�
 for f in "${KEYS[@]}"; do
     echo "  Ключ:  ${SSH_DIR}/${f}"
     echo "  Pub:   ${SSH_DIR}/${f}.pub"
+    echo "  ── Публичный ключ (скопируй на сервер в authorized_keys) ──"
+    sed 's/^/  /' "${SSH_DIR}/${f}.pub"
+    echo ""
 done
 echo ""
 echo "Подключение:"

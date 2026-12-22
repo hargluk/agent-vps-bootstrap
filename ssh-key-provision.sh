@@ -528,10 +528,27 @@ menu_main() {
 
 # ─── Точка входа ─────────────────────────────────────────────────
 main() {
-    local default_user="${SUDO_USER:-$(id -un)}"
+    local default_user="${SUDO_USER:-}"
+
+    if [[ -z "$default_user" ]]; then
+        if [[ $EUID -eq 0 ]]; then
+            echo "Скрипт запущен от root (SUDO_USER не задан)."
+            echo "Укажи локального пользователя — владельца ключей (не root, если не нужно в /root/.ssh)."
+            default_user=$(ask "Локальный пользователь" "")
+            [[ -n "$default_user" ]] || die "Пользователь не указан"
+        else
+            default_user="$(id -un)"
+        fi
+    fi
+
     if ! set_local_user "$default_user"; then
         die "Не удалось установить локального пользователя: $default_user"
     fi
+
+    if [[ "$LOCAL_USER" == "root" ]]; then
+        warn "Выбран root — ключи будут в /root/.ssh. Сменить можно в пункте 5 меню."
+    fi
+
     while true; do
         menu_main
     done

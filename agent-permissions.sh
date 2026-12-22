@@ -484,7 +484,7 @@ do_secure_env() {
 # ---------- 12. Быстрый набор ----------
 do_quick_all() {
     ask_user || return 1
-    echo "Установлю sudoers для:     echo "Установлю sudoers для: logs, nginx, fail2ban, ufw, docker logs, crontab, authorized-keys (пункты 3–10)."logs, nginx, fail2ban, ufw, docker logs, crontab, authorized-keys (что доступно)."
+    echo "Установлю sudoers для: logs, nginx, fail2ban, ufw, docker logs, crontab, authorized-keys (пункты 3–10)."
     confirm "Продолжить?" || return 1
     do_sudoers_logs        || true
     do_sudoers_nginx       || true

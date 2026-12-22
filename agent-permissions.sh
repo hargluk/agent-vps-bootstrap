@@ -1,540 +1,642 @@
 #!/usr/bin/env bash
-# ssh-key-provision.sh — интерактивное меню для управления SSH-ключами
-#
-# Пункты меню:
-#   1) Создать ключи и запись в ~/.ssh/config
-#   2) Показать созданные ключи (с суффиксом _HOST)
-#   3) Показать содержимое ~/.ssh/config
-#   4) Удалить ключи и записи из ~/.ssh/config
-#   5) Сменить локального пользователя
-#   0) Выход
-set -euo pipefail
+# agent-permissions.sh — интерактивная настройка read-only доступа для ИИ-агента на внешнем VPS.
+# Запуск: sudo ./agent-permissions.sh
+# Автоустановка пакетов: sudo AUTO_INSTALL=1 ./agent-permissions.sh
 
-# ─── Справка ─────────────────────────────────────────────────────
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    cat <<'EOF'
-ssh-key-provision — интерактивное меню для управления SSH-ключами
+set -o pipefail
 
-Запуск:
-  sudo ssh-key-provision
+USERNAME="${USERNAME:-aiagent}"
+AUTO_INSTALL="${AUTO_INSTALL:-0}"
 
-Меню:
-  1) Создать ключи и запись в ~/.ssh/config
-  2) Показать созданные ключи (с суффиксом _HOST)
-  3) Показать содержимое ~/.ssh/config
-  4) Удалить ключи и записи из ~/.ssh/config
-  5) Сменить локального пользователя
-  0) Выход
+# ---------- helpers ----------
+need_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "ERROR: запускать под root (sudo $0)" >&2
+        exit 1
+    fi
+}
 
-При создании ключей спрашивает:
-  - пользователя на удалённом сервере
-  - адрес/хост удалённого сервера
-  - SSH-порт
-  - типы ключей (ed25519,rsa,ecdsa)
-  - комментарий
-  - passphrase
-  - публикацию .pub через ssh-copy-id
-  - alias для ~/.ssh/config
-
-Всегда:
-  - имя ключа с суффиксом _<HOST>
-  - запись Host <alias> в ~/.ssh/config
-  - вывод содержимого .pub в конце (для ручного копирования)
-EOF
-    exit 0
-fi
-
-# ─── Хелперы ─────────────────────────────────────────────────────
-die()  { echo "ERROR: $*" >&2; exit 1; }
-log()  { echo "==> $*"; }
-warn() { echo "WARN: $*" >&2; }
+pause() { read -rp "Нажмите Enter для продолжения..." _; }
 
 ask() {
-    local prompt="$1" default="${2:-}" answer
-    if [[ -n "$default" ]]; then
-        read -r -p "  $prompt [$default]: " answer
-        echo "${answer:-$default}"
-    else
-        read -r -p "  $prompt: " answer
-        echo "$answer"
+    local prompt="$1" default="${2:-}" var
+    read -rp "${prompt}${default:+ [${default}]}: " var
+    echo "${var:-$default}"
+}
+
+confirm() {
+    local prompt="$1"
+    read -rp "$prompt (y/n): " yn
+    [[ "$yn" == "y" || "$yn" == "Y" ]]
+}
+
+ask_user() {
+    local u
+    u=$(ask "Имя пользователя" "$USERNAME")
+    USERNAME="$u"
+    if [[ -z "$u" ]]; then
+        echo "Пустое имя — отмена."
+        return 1
     fi
-}
-
-ask_yesno() {
-    local prompt="$1" default="${2:-n}" answer
-    local hint="y/N"; [[ "$default" == "y" ]] && hint="Y/n"
-    while true; do
-        read -r -p "  $prompt [$hint]: " answer
-        answer="${answer:-$default}"
-        case "${answer,,}" in
-            y|yes|д|да) echo 1; return ;;
-            n|no|н|нет) echo 0; return ;;
-            *) echo "  Введите y или n" >&2 ;;
-        esac
-    done
-}
-
-# ─── Глобальное состояние ────────────────────────────────────────
-LOCAL_USER=""
-LOCAL_HOME=""
-SSH_DIR=""
-
-# ─── Установка локального пользователя ───────────────────────────
-# Возвращает: 0 — ok, 1 — пользователя нет, 2 — нет домашнего каталога
-set_local_user() {
-    local name="$1"
-    id "$name" >/dev/null 2>&1 || return 1
-    LOCAL_HOME=$(getent passwd "$name" | cut -d: -f6)
-    [[ -d "$LOCAL_HOME" ]] || return 2
-    LOCAL_USER="$name"
-    SSH_DIR="${LOCAL_HOME}/.ssh"
+    if ! id "$u" >/dev/null 2>&1; then
+        echo "Пользователь '$u' не существует."
+        return 1
+    fi
     return 0
 }
 
-# ─── Проверка прав ───────────────────────────────────────────────
-check_access() {
-    local need_write="${1:-0}"
-    if [[ ! -d "$SSH_DIR" ]]; then
-        if [[ $need_write -eq 1 ]]; then
-            warn "Каталог $SSH_DIR не существует — будет создан при создании ключей"
+# ---------- package manager ----------
+detect_pkgmgr() {
+    if command -v apt-get >/dev/null 2>&1; then echo "apt"
+    elif command -v dnf >/dev/null 2>&1;     then echo "dnf"
+    elif command -v yum >/dev/null 2>&1;     then echo "yum"
+    elif command -v apk >/dev/null 2>&1;     then echo "apk"
+    elif command -v pacman >/dev/null 2>&1;  then echo "pacman"
+    else echo "unknown"
+    fi
+}
+
+# pkg_install <пакет> — установить один пакет
+pkg_install() {
+    local pkg="$1"
+    local pm; pm=$(detect_pkgmgr)
+    case "$pm" in
+        apt)    DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$pkg" ;;
+        dnf)    dnf install -y "$pkg" ;;
+        yum)    yum install -y "$pkg" ;;
+        apk)    apk add --no-cache "$pkg" ;;
+        pacman) pacman -S --noconfirm "$pkg" ;;
+        *)      echo "Неизвестный пакетный менеджер (нет apt/dnf/yum/apk/pacman)." >&2; return 1 ;;
+    esac
+}
+
+# ensure_cmd <команда> <пакет> — проверить команду, при отсутствии поставить
+ensure_cmd() {
+    local cmd="$1" pkg="$2"
+    if command -v "$cmd" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -z "$pkg" ]]; then
+        echo "  команда '$cmd' отсутствует, пакет неизвестен — пропуск" >&2
+        return 1
+    fi
+    if [[ "$AUTO_INSTALL" == "1" ]]; then
+        echo "  устанавливаю пакет '$pkg' (нужен для '$cmd')..."
+        pkg_install "$pkg" >/dev/null 2>&1 || { echo "  ошибка установки $pkg"; return 1; }
+    else
+        echo "  команда '$cmd' отсутствует. Установить пакет '$pkg'? (y/n)"
+        read -rp "  > " yn
+        if [[ "$yn" == "y" || "$yn" == "Y" ]]; then
+            pkg_install "$pkg" || { echo "  ошибка установки $pkg"; return 1; }
+        else
+            echo "  пропуск (нужен пакет '$pkg')"
+            return 1
+        fi
+    fi
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "  ОШИБКА: '$cmd' всё ещё отсутствует после установки '$pkg'" >&2
+        return 1
+    fi
+    return 0
+}
+
+# ---------- sudoers ----------
+write_sudoers() {
+    local fname="$1" content="$2"
+    local target="/etc/sudoers.d/${fname}"
+    local tmp; tmp=$(mktemp)
+    printf '%s\n' "$content" > "$tmp"
+
+    if ! visudo -cf "$tmp" >/dev/null 2>&1; then
+        echo "ОШИБКА СИНТАКСИСА sudoers:"
+        visudo -cf "$tmp" || true
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if [[ -f "$target" ]] && ! cmp -s "$tmp" "$target"; then
+        local bak="${target}.bak.$(date +%Y%m%d-%H%M%S)"
+        cp -a "$target" "$bak"
+        echo "Бэкап: $bak"
+    fi
+
+    install -m 440 -o root -g root "$tmp" "$target"
+    echo "Установлено: $target"
+    rm -f "$tmp"
+}
+
+# ============================================================
+# D) Проверка/установка зависимостей
+# ============================================================
+do_deps() {
+    local pm; pm=$(detect_pkgmgr)
+    echo "Пакетный менеджер: $pm"
+    echo
+    # cmd:pkg:зачем
+    local checks=(
+        "sudo:sudo:запуск скрипта и sudoers"
+        "visudo:sudo:проверка синтаксиса sudoers"
+        "useradd:passwd:создание пользователя (основное)"
+        "usermod:passwd:добавление в группы"
+        "getent:libc-bin:чтение групп/пользователей"
+        "id:coreutils:проверка пользователя"
+        "journalctl:systemd:чтение журналов"
+        "systemctl:systemd:управление сервисами"
+        "python3:python3:правка JSON и обёртки"
+        "curl:curl:проверки API"
+        "crontab:cron:чтение crontab"
+        "nano:nano:редактирование файлов"
+        "ss:iproute2:сетевые проверки"
+        "ping:iputils-ping:проверки доступности"
+        "nc:netcat-openbsd:проверки портов"
+        "adduser:adduser:создание пользователя (fallback)"
+        "jq:jq:альтернатива python3 для JSON"
+    )
+
+    local missing_pkgs=()
+    for entry in "${checks[@]}"; do
+        IFS=: read -r cmd pkg desc <<< "$entry"
+        if command -v "$cmd" >/dev/null 2>&1; then
+            printf '  [OK]  %-12s (%s)\n' "$cmd" "$desc"
+        else
+            printf '  [--]  %-12s — нет (%s) [пакет: %s]\n' "$cmd" "$desc" "$pkg"
+            missing_pkgs+=("$pkg")
+        fi
+    done
+
+    if [[ ${#missing_pkgs[@]} -eq 0 ]]; then
+        echo
+        echo "Все базовые пакеты на месте."
+        return 0
+    fi
+
+    # дедупликация пакетов
+    local uniq_pkgs
+    uniq_pkgs=$(printf '%s\n' "${missing_pkgs[@]}" | sort -u | tr '\n' ' ')
+    echo
+    echo "Отсутствуют пакеты: $uniq_pkgs"
+
+    if [[ "$AUTO_INSTALL" != "1" ]]; then
+        if ! confirm "Установить их сейчас?"; then
+            echo "Отмена. Можно установить вручную или запустить скрипт с AUTO_INSTALL=1."
             return 0
         fi
-        warn "Каталог $SSH_DIR не существует"
-        return 1
-    fi
-    if [[ ! -r "$SSH_DIR" ]]; then
-        warn "Нет прав на чтение $SSH_DIR. Запустите через sudo."
-        return 1
-    fi
-    if [[ $need_write -eq 1 && ! -w "$SSH_DIR" ]]; then
-        warn "Нет прав на запись в $SSH_DIR. Запустите через sudo."
-        return 1
-    fi
-    return 0
-}
-
-# ─── 1. Создать ключи ───────────────────────────────────────────
-do_create() {
-    echo ""
-    echo "──────── Создание SSH-ключей ────────"
-    echo ""
-
-    echo "[1/8] Пользователь на удалённом сервере"
-    local REMOTE_USER
-    REMOTE_USER=$(ask "Имя")
-    [[ -n "$REMOTE_USER" ]] || { warn "Отменено"; return; }
-    echo ""
-
-    echo "[2/8] Адрес удалённого сервера"
-    local REMOTE_HOST
-    REMOTE_HOST=$(ask "IP или hostname")
-    [[ -n "$REMOTE_HOST" ]] || { warn "Отменено"; return; }
-    echo ""
-
-    echo "[3/8] SSH-порт"
-    local REMOTE_PORT
-    REMOTE_PORT=$(ask "Порт" "22")
-    echo ""
-
-    echo "[4/8] Типы ключей (через запятую: ed25519, rsa, ecdsa)"
-    local KEY_TYPES
-    KEY_TYPES=$(ask "Типы" "ed25519")
-    echo ""
-
-    echo "[5/8] Комментарий ключа"
-    local COMMENT
-    COMMENT=$(ask "Комментарий" "${REMOTE_USER}@${REMOTE_HOST}")
-    echo ""
-
-    echo "[6/8] Passphrase (шифрование ключа на диске)"
-    local USE_PASSPHRASE
-    USE_PASSPHRASE=$(ask_yesno "Задать passphrase?" "n")
-    echo ""
-
-    echo "[7/8] Публикация ключа на сервер"
-    local DEPLOY
-    DEPLOY=$(ask_yesno "Скопировать .pub через ssh-copy-id?" "n")
-    echo ""
-
-    echo "[8/8] Alias для ~/.ssh/config"
-    local host_safe="${REMOTE_HOST//[^a-zA-Z0-9._-]/_}"
-    local ALIAS
-    ALIAS=$(ask "Host alias" "${REMOTE_USER}-${host_safe}")
-    echo ""
-
-    echo "──────── Итог ────────"
-    echo "  Локальный пользователь:  $LOCAL_USER"
-    echo "  Удалённый пользователь:  $REMOTE_USER"
-    echo "  Удалённый хост:          $REMOTE_HOST"
-    echo "  Порт:                    $REMOTE_PORT"
-    echo "  Типы ключей:             $KEY_TYPES"
-    echo "  Комментарий:             $COMMENT"
-    echo "  Passphrase:              $([[ $USE_PASSPHRASE -eq 1 ]] && echo "да" || echo "нет")"
-    echo "  Deploy:                  $([[ $DEPLOY -eq 1 ]] && echo "да" || echo "нет")"
-    echo "  Host alias:              $ALIAS"
-    echo ""
-    local confirm
-    read -r -p "Продолжить? [Y/n]: " confirm
-    confirm="${confirm:-y}"
-    [[ "${confirm,,}" =~ ^(n|no|н|нет)$ ]] && { log "Отменено"; return; }
-
-    # Валидация типов
-    local -a TYPES
-    IFS=',' read -ra TYPES <<< "$KEY_TYPES"
-    local i t
-    for i in "${!TYPES[@]}"; do
-        TYPES[$i]=$(echo "${TYPES[$i]}" | tr -d '[:space:]')
-    done
-    for t in "${TYPES[@]}"; do
-        case "$t" in ed25519|rsa|ecdsa) ;; *) die "Неподдерживаемый тип ключа: $t";; esac
-    done
-    [[ ${#TYPES[@]} -gt 0 ]] || { warn "Не задано ни одного типа ключа"; return; }
-
-    # Права
-    local NEED_CHOWN=0
-    if [[ $EUID -eq 0 ]]; then
-        NEED_CHOWN=1
-    else
-        [[ "$(id -un)" == "$LOCAL_USER" ]] || die "Запустите от '$LOCAL_USER' или от root"
     fi
 
-    # Расчёт путей
-    local HOST_SAFE="${REMOTE_HOST//[^a-zA-Z0-9._-]/_}"
-    local -a KEYS=()
-    local fname outfile
-    for t in "${TYPES[@]}"; do
-        fname="id_${t}_${REMOTE_USER}_${HOST_SAFE}"
-        outfile="${SSH_DIR}/${fname}"
-        if [[ -e "$outfile" ]]; then
-            local ow
-            ow=$(ask_yesno "Ключ $outfile уже существует. Перезаписать?" "n")
-            [[ $ow -eq 1 ]] || { log "Отменено"; return; }
-            rm -f "$outfile" "${outfile}.pub"
-        fi
-        KEYS+=("$fname")
-    done
-
-    # Создание .ssh
-    mkdir -p "$SSH_DIR"
-    chmod 700 "$SSH_DIR"
-    [[ $NEED_CHOWN -eq 1 ]] && chown "$LOCAL_USER:$LOCAL_USER" "$SSH_DIR"
-
-    # Генерация
-    local -a targs
-    for i in "${!TYPES[@]}"; do
-        t="${TYPES[$i]}"
-        outfile="${SSH_DIR}/${KEYS[$i]}"
-        case "$t" in
-            ed25519) targs=(-t ed25519) ;;
-            rsa)     targs=(-t rsa -b 4096) ;;
-            ecdsa)   targs=(-t ecdsa -b 521) ;;
-        esac
-        log "Генерирую $t: $outfile"
-        if [[ $USE_PASSPHRASE -eq 1 ]]; then
-            ssh-keygen "${targs[@]}" -C "$COMMENT" -f "$outfile"
+    echo "Устанавливаю..."
+    for p in $uniq_pkgs; do
+        if pkg_install "$p"; then
+            echo "  [+] $p установлен"
         else
-            ssh-keygen "${targs[@]}" -C "$COMMENT" -f "$outfile" -N ""
+            echo "  [-] $p — ошибка"
         fi
-        chmod 600 "$outfile"
-        chmod 644 "${outfile}.pub"
-        [[ $NEED_CHOWN -eq 1 ]] && chown "$LOCAL_USER:$LOCAL_USER" "$outfile" "${outfile}.pub"
     done
 
-    # ~/.ssh/config
-    local CONFIG="${SSH_DIR}/config"
-    if [[ -f "$CONFIG" ]] && grep -qE "^Host[[:space:]]+${ALIAS}([[:space:]]|$)" "$CONFIG"; then
-        warn "Host '$ALIAS' уже есть в $CONFIG — пропускаю"
+    echo
+    echo "Проверка после установки:"
+    local still_missing=0
+    for entry in "${checks[@]}"; do
+        IFS=: read -r cmd pkg desc <<< "$entry"
+        if command -v "$cmd" >/dev/null 2>&1; then
+            printf '  [OK]  %-12s\n' "$cmd"
+        else
+            printf '  [--]  %-12s — всё ещё отсутствует\n' "$cmd"
+            still_missing=1
+        fi
+    done
+    if [[ $still_missing -eq 0 ]]; then
+        echo "Готово: все зависимости на месте."
     else
-        log "Добавляю Host '$ALIAS' в $CONFIG"
-        {
-            echo ""
-            echo "Host $ALIAS"
-            echo "    HostName $REMOTE_HOST"
-            echo "    User $REMOTE_USER"
-            echo "    Port $REMOTE_PORT"
-            for f in "${KEYS[@]}"; do
-                echo "    IdentityFile ${SSH_DIR}/${f}"
-            done
-            echo "    IdentitiesOnly yes"
-        } >> "$CONFIG"
-        chmod 600 "$CONFIG"
-        [[ $NEED_CHOWN -eq 1 ]] && chown "$LOCAL_USER:$LOCAL_USER" "$CONFIG"
-    fi
-
-    # Deploy
-    if [[ $DEPLOY -eq 1 ]]; then
-        for f in "${KEYS[@]}"; do
-            local pub="${SSH_DIR}/${f}.pub"
-            log "Публикую $pub -> ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_PORT}"
-            if [[ $NEED_CHOWN -eq 1 ]]; then
-                sudo -u "$LOCAL_USER" -H ssh-copy-id -i "$pub" -p "$REMOTE_PORT" \
-                    "${REMOTE_USER}@${REMOTE_HOST}" || warn "ssh-copy-id не удался для $pub"
-            else
-                ssh-copy-id -i "$pub" -p "$REMOTE_PORT" \
-                    "${REMOTE_USER}@${REMOTE_HOST}" || warn "ssh-copy-id не удался для $pub"
-            fi
-        done
-    fi
-
-    # Итог
-    echo ""
-    echo "════════════════════════════════════════════"
-    echo "  Готово"
-    echo "════════════════════════════════════════════"
-    for f in "${KEYS[@]}"; do
-        echo "  Ключ:  ${SSH_DIR}/${f}"
-        echo "  Pub:   ${SSH_DIR}/${f}.pub"
-        echo "  ── Публичный ключ (скопируй на сервер в authorized_keys) ──"
-        sed 's/^/  /' "${SSH_DIR}/${f}.pub"
-        echo ""
-    done
-    echo "Подключение:"
-    echo "  ssh ${ALIAS}"
-    echo "  # или напрямую:"
-    echo "  ssh -i ${SSH_DIR}/${KEYS[0]} -p ${REMOTE_PORT} ${REMOTE_USER}@${REMOTE_HOST}"
-    echo ""
-    echo "Напоминание на удалённом сервере (${REMOTE_HOST}):"
-    echo "  chmod 700  /home/${REMOTE_USER}/.ssh"
-    echo "  chmod 600  /home/${REMOTE_USER}/.ssh/authorized_keys"
-    echo "  chmod go-w /home/${REMOTE_USER}"
-    echo ""
-}
-
-# ─── 2. Показать созданные ключи ─────────────────────────────────
-do_list_keys() {
-    echo ""
-    echo "──────── Созданные ключи (с суффиксом _HOST) ────────"
-    if ! check_access 0; then
-        echo ""
-        return
-    fi
-    local found=0
-    local f base fp comment config hostname
-    config="${SSH_DIR}/config"
-    for f in "$SSH_DIR"/id_*; do
-        [[ -f "$f" ]] || continue
-        base=$(basename "$f")
-        [[ "$base" == *.pub ]] && continue
-        if [[ "$base" =~ ^id_(ed25519|rsa|ecdsa|dsa|ecdsa-sk|ed25519-sk)_.+_.+$ ]]; then
-            found=1
-            fp=$(ssh-keygen -lf "$f" 2>/dev/null | awk '{print $2}' || echo "?")
-            comment=$(ssh-keygen -lf "$f" 2>/dev/null | awk '{print $3, $4, $5}' | sed 's/ *$//' || echo "?")
-            echo "  Файл:        $f"
-            echo "  Отпечаток:   ${fp:-?}"
-            echo "  Комментарий: ${comment:-?}"
-            if [[ -f "${f}.pub" ]]; then
-                echo "  Pub:         ${f}.pub"
-            else
-                echo "  Pub:         (отсутствует)"
-            fi
-            if [[ -f "$config" ]] && grep -qF "IdentityFile ${f}" "$config"; then
-                hostname=$(grep -B10 -F "IdentityFile ${f}" "$config" | grep -E "^Host[[:space:]]" | tail -1 | awk '{print $2}')
-                echo "  Host в config: ${hostname:-?}"
-            else
-                echo "  Host в config: (не найден)"
-            fi
-            echo ""
-        fi
-    done
-    if [[ $found -eq 0 ]]; then
-        echo "  Ключей с суффиксом _HOST не найдено."
-        echo ""
+        echo "Остались отсутствующие — проверьте подключение к репозиториям (apt-get update)."
     fi
 }
 
-# ─── 3. Показать config ──────────────────────────────────────────
-do_list_config() {
-    echo ""
-    echo "──────── Содержимое ${SSH_DIR}/config ────────"
-    if ! check_access 0; then
-        echo ""
-        return
-    fi
-    local config="${SSH_DIR}/config"
-    if [[ ! -f "$config" ]]; then
-        echo "  Файл $config не существует."
-        echo ""
-        return
-    fi
-    echo ""
-    sed 's/^/  /' "$config"
-    echo ""
-}
+# ---------- 1. Создать/настроить пользователя ----------
+do_user() {
+    local u
+    u=$(ask "Имя пользователя" "$USERNAME")
+    [[ -z "$u" ]] && { echo "Отмена."; return 1; }
+    USERNAME="$u"
 
-# ─── 4. Удалить ключи и записи из config ────────────────────────
-do_delete() {
-    echo ""
-    echo "──────── Удаление ключей и записей из config ────────"
-    if ! check_access 1; then
-        echo ""
-        return
-    fi
-
-    local -a KEYS=()
-    local f base
-    for f in "$SSH_DIR"/id_*; do
-        [[ -f "$f" ]] || continue
-        base=$(basename "$f")
-        [[ "$base" == *.pub ]] && continue
-        if [[ "$base" =~ ^id_(ed25519|rsa|ecdsa|dsa|ecdsa-sk|ed25519-sk)_.+_.+$ ]]; then
-            KEYS+=("$f")
-        fi
-    done
-
-    if [[ ${#KEYS[@]} -eq 0 ]]; then
-        echo "  Ключей с суффиксом _HOST не найдено. Нечего удалять."
-        echo ""
-        return
-    fi
-
-    echo "  Найденные ключи:"
-    echo ""
-    local i=1
-    for f in "${KEYS[@]}"; do
-        base=$(basename "$f")
-        echo "    $i) $base"
-        i=$((i+1))
-    done
-    echo ""
-    echo "    0) Отмена"
-    echo "    a) Удалить все"
-    echo ""
-
-    local choice
-    read -r -p "  Выбор (номер, 'a' для всех, '0' для отмены): " choice
-
-    local -a TO_DELETE=()
-    case "$choice" in
-        0|"") log "Отменено"; return ;;
-        a|A) TO_DELETE=("${KEYS[@]}") ;;
-        *)
-            local -a nums
-            IFS=',' read -ra nums <<< "$choice"
-            local n
-            for n in "${nums[@]}"; do
-                n=$(echo "$n" | tr -d '[:space:]')
-                if [[ "$n" =~ ^[0-9]+$ ]] && [[ $n -ge 1 && $n -le ${#KEYS[@]} ]]; then
-                    TO_DELETE+=("${KEYS[$((n-1))]}")
-                else
-                    warn "Пропускаю некорректный номер: $n"
-                fi
-            done
-            ;;
-    esac
-
-    if [[ ${#TO_DELETE[@]} -eq 0 ]]; then
-        log "Ничего не выбрано — отмена"
-        return
-    fi
-
-    echo ""
-    echo "  Будут удалены:"
-    for f in "${TO_DELETE[@]}"; do
-        echo "    - $(basename "$f")"
-    done
-    echo ""
-    local confirm
-    confirm=$(ask_yesno "Удалить перечисленные ключи и их записи в config?" "n")
-    [[ $confirm -eq 1 ]] || { log "Отменено"; return; }
-
-    local config="${SSH_DIR}/config"
-    for f in "${TO_DELETE[@]}"; do
-        log "Удаляю ключ: $f"
-        rm -f "$f" "${f}.pub"
-        if [[ -f "$config" ]] && grep -qF "IdentityFile ${f}" "$config"; then
-            if command -v python3 >/dev/null 2>&1; then
-                python3 - "$config" "$f" <<'PYEOF'
-import sys, re
-config_file, key_path = sys.argv[1], sys.argv[2]
-with open(config_file, 'r') as fp:
-    content = fp.read()
-blocks = re.split(r'(?=^Host[ \t])', content, flags=re.M)
-result = []
-for block in blocks:
-    if not block.strip():
-        result.append(block)
-        continue
-    if key_path in block:
-        lines = block.split('\n')
-        new_lines = [l for l in lines if not (l.strip().startswith('IdentityFile') and key_path in l)]
-        new_block = '\n'.join(new_lines)
-        if 'IdentityFile' in new_block:
-            result.append(new_block)
-    else:
-        result.append(block)
-with open(config_file, 'w') as fp:
-    fp.write(''.join(result))
-PYEOF
-                log "Запись Host для $(basename "$f") удалена из $config"
-            else
-                warn "python3 не найден — удаляю только строку IdentityFile"
-                sed -i "\|IdentityFile ${f}|d" "$config"
-                log "Строка IdentityFile удалена из $config (блок Host остался)"
-            fi
-        fi
-    done
-
-    echo ""
-    log "Готово. Удалено ключей: ${#TO_DELETE[@]}"
-    echo ""
-}
-
-# ─── 5. Сменить локального пользователя ──────────────────────────
-do_change_user() {
-    echo ""
-    echo "──────── Смена локального пользователя ────────"
-    echo "  Текущий: $LOCAL_USER ($SSH_DIR)"
-    echo ""
-    local new_user
-    new_user=$(ask "Новый локальный пользователь" "$LOCAL_USER")
-    [[ -n "$new_user" ]] || { log "Отменено"; return; }
-    if set_local_user "$new_user"; then
-        log "Локальный пользователь: $LOCAL_USER"
-        log "SSH каталог: $SSH_DIR"
+    if id "$u" >/dev/null 2>&1; then
+        echo "Пользователь $u уже существует: $(id -nG "$u")"
     else
-        warn "Не удалось переключиться на '$new_user' (нет пользователя или домашнего каталога)"
-    fi
-    echo ""
-}
+        # useradd (passwd) → adduser (adduser) — что есть
+        ensure_cmd useradd passwd 2>/dev/null || true
+        ensure_cmd adduser adduser 2>/dev/null || true
 
-# ─── Главное меню ────────────────────────────────────────────────
-menu_main() {
-    echo ""
-    echo "════════════════════════════════════════════"
-    echo "  SSH Key Provision — меню"
-    echo "  Локальный пользователь: $LOCAL_USER"
-    echo "  SSH каталог: $SSH_DIR"
-    echo "════════════════════════════════════════════"
-    echo "  1) Создать ключи и запись в ~/.ssh/config"
-    echo "  2) Показать созданные ключи (с суффиксом _HOST)"
-    echo "  3) Показать содержимое ~/.ssh/config"
-    echo "  4) Удалить ключи и записи из ~/.ssh/config"
-    echo "  5) Сменить локального пользователя"
-    echo "  0) Выход"
-    echo ""
-    local choice
-    read -r -p "Выбор: " choice
-    echo ""
-    case "$choice" in
-        1) do_create ;;
-        2) do_list_keys ;;
-        3) do_list_config ;;
-        4) do_delete ;;
-        5) do_change_user ;;
-        0|q|Q) log "Выход."; exit 0 ;;
-        *) warn "Неизвестный пункт: $choice" ;;
-    esac
-}
-
-# ─── Точка входа ─────────────────────────────────────────────────
-main() {
-    local default_user="${SUDO_USER:-$(id -un)}"
-    if ! set_local_user "$default_user"; then
-        die "Не удалось установить локального пользователя: $default_user"
+        local created=0
+        if command -v useradd >/dev/null 2>&1; then
+            if useradd -m -s /bin/bash "$u" 2>&1; then
+                created=1
+            else
+                echo "useradd вернул ошибку"
+            fi
+        fi
+        if [[ $created -eq 0 ]] && command -v adduser >/dev/null 2>&1; then
+            if adduser --disabled-password --gecos "" "$u" 2>&1; then
+                created=1
+            else
+                echo "adduser вернул ошибку"
+            fi
+        fi
+        if [[ $created -eq 0 ]]; then
+            echo "ОШИБКА: не удалось создать пользователя $u."
+            echo "Проверьте: command -v useradd; dpkg -l passwd | grep ^ii"
+            return 1
+        fi
+        if ! id "$u" >/dev/null 2>&1; then
+            echo "ОШИБКА: пользователь $u не появился после создания."
+            return 1
+        fi
+        # Если useradd не создал home — создаём явно
+        if [[ ! -d "/home/$u" ]]; then
+            install -d -m 750 -o "$u" -g "$u" "/home/$u"
+            echo "  создан /home/$u вручную (useradd -m не сработал)"
+        fi
+        echo "Создан: $u"
     fi
-    while true; do
-        menu_main
+
+    for g in adm systemd-journal users; do
+        if ! getent group "$g" >/dev/null 2>&1; then
+            echo "  группа $g отсутствует — пропуск"
+            continue
+        fi
+        if id -nG "$u" | tr ' ' '\n' | grep -qx "$g"; then
+            echo "  уже в группе $g"
+        else
+            if usermod -aG "$g" "$u" 2>&1; then
+                echo "  добавлен в группу $g"
+            else
+                echo "  ОШИБКА: не удалось добавить в $g"
+            fi
+        fi
     done
+
+    echo
+    echo "ВАЖНО: чтобы новые группы применились к текущей сессии,"
+    echo "нужен перелогин пользователя $u (выйти/зайти по SSH)."
+    echo "sudoers-правила работают сразу, но чтение journald — только после перелогина."
 }
 
-main "$@"
+# ---------- 2. SSH-ключ ----------
+do_ssh() {
+    local u key home
+    u=$(ask "Имя пользователя" "$USERNAME")
+    [[ -z "$u" ]] && { echo "Отмена."; return 1; }
+    USERNAME="$u"
+    if ! id "$u" >/dev/null 2>&1; then
+        echo "Пользователь '$u' не существует — сначала пункт 1."
+        return 1
+    fi
+
+    echo "Вставьте публичный ключ (одной строкой) или путь к файлу:"
+    read -rp "> " key
+    key="${key//$'\r'/}"
+    [[ -z "$key" ]] && { echo "Пусто."; return 1; }
+    [[ -f "$key" ]] && key=$(head -n1 "$key" | tr -d '\r')
+    if ! echo "$key" | grep -qE '^(ssh-|ecdsa-|sk-)'; then
+        echo "Не похоже на публичный ключ."
+        confirm "Продолжить всё равно?" || return 1
+    fi
+
+    home="/home/$u"
+    install -d -m 700 -o "$u" -g "$u" "$home/.ssh"
+    install -m 600 -o "$u" -g "$u" /dev/null "$home/.ssh/authorized_keys"
+    if grep -qF "$key" "$home/.ssh/authorized_keys"; then
+        echo "Ключ уже есть — не добавляю."
+    else
+        printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
+        echo "Ключ добавлен."
+    fi
+    chown -R "$u:$u" "$home/.ssh"
+    chmod 750 "$home"
+    chmod 700 "$home/.ssh"
+    chmod 600 "$home/.ssh/authorized_keys"
+    echo "Готово: $home/.ssh/authorized_keys"
+}
+
+# ---------- 3. sudoers: logs ----------
+do_sudoers_logs() {
+    ask_user || return 1
+    local j a s parts=()
+    j=$(command -v journalctl  || true)
+    a=$(command -v ausearch    || true)
+    s=$(command -v systemctl   || true)
+    [[ -n "$j" ]] && parts+=("$j")
+    [[ -n "$a" ]] && parts+=("$a")
+    [[ -n "$s" ]] && parts+=("$s status *, $s is-active *")
+    if [[ ${#parts[@]} -eq 0 ]]; then
+        echo "Не найдены journalctl / ausearch / systemctl — пропуск."
+        return 1
+    fi
+    local joined=""
+    for p in "${parts[@]}"; do
+        [[ -n "$joined" ]] && joined+=", "
+        joined+="$p"
+    done
+    write_sudoers "${USERNAME}-logs" "$USERNAME ALL=(root) NOPASSWD: $joined"
+}
+
+# ---------- 4. sudoers: nginx -t ----------
+do_sudoers_nginx() {
+    ask_user || return 1
+    local n; n=$(command -v nginx || true)
+    [[ -z "$n" ]] && { echo "nginx не найден."; return 1; }
+    write_sudoers "${USERNAME}-nginx" "$USERNAME ALL=(root) NOPASSWD: $n -t"
+}
+
+# ---------- 5. sudoers: fail2ban-client status ----------
+do_sudoers_fail2ban() {
+    ask_user || return 1
+    local f; f=$(command -v fail2ban-client || true)
+    [[ -z "$f" ]] && { echo "fail2ban-client не найден."; return 1; }
+    write_sudoers "${USERNAME}-fail2ban" \
+"$USERNAME ALL=(root) NOPASSWD: $f status
+$USERNAME ALL=(root) NOPASSWD: $f status *"
+}
+
+# ---------- 6. sudoers: ufw status ----------
+do_sudoers_ufw() {
+    ask_user || return 1
+    local w; w=$(command -v ufw || true)
+    [[ -z "$w" ]] && { echo "ufw не найден."; return 1; }
+    write_sudoers "${USERNAME}-ufw" \
+"$USERNAME ALL=(root) NOPASSWD: $w status, $w status verbose, $w status numbered"
+}
+
+# ---------- 7. sudoers: docker logs * ----------
+do_sudoers_docker_logs() {
+    ask_user || return 1
+    local d; d=$(command -v docker || true)
+    [[ -z "$d" ]] && { echo "docker не найден."; return 1; }
+    write_sudoers "${USERNAME}-docker-logs" "$USERNAME ALL=(root) NOPASSWD: $d logs *"
+}
+
+# ---------- 8. sudoers: docker inspect <container> ----------
+do_sudoers_docker_inspect() {
+    ask_user || return 1
+    local d c; d=$(command -v docker || true)
+    [[ -z "$d" ]] && { echo "docker не найден."; return 1; }
+    c=$(ask "Имя контейнера (без пробелов)")
+    [[ -z "$c" ]] && { echo "Отмена."; return 1; }
+    write_sudoers "${USERNAME}-docker-inspect-${c}" \
+"$USERNAME ALL=(root) NOPASSWD: $d inspect $c"
+}
+
+# ---------- 9. Docker → journald ----------
+do_docker_journald() {
+    local dj="/etc/docker/daemon.json"
+    echo "Файл: $dj"
+    if [[ -f "$dj" ]] && grep -q '"log-driver"[[:space:]]*:[[:space:]]*"journald"' "$dj"; then
+        echo "Уже настроено: log-driver=journald"
+        return 0
+    fi
+    echo "Текущее содержимое:"
+    if [[ -f "$dj" ]]; then cat "$dj"; else echo "(файла нет)"; fi
+    echo
+    confirm "Добавить/выставить \"log-driver\": \"journald\"?" || return 1
+
+    ensure_cmd python3 python3 2>/dev/null || ensure_cmd jq jq 2>/dev/null || {
+        echo "Нужен python3 или jq для правки JSON."
+        return 1
+    }
+
+    if [[ -f "$dj" ]]; then
+        cp -a "$dj" "${dj}.bak.$(date +%Y%m%d-%H%M%S)"
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$dj" <<'PY'
+import json, sys
+p = sys.argv[1]
+with open(p) as f: d = json.load(f)
+d["log-driver"] = "journald"
+with open(p, "w") as f: json.dump(d, f, indent=2, ensure_ascii=False)
+PY
+        elif command -v jq >/dev/null 2>&1; then
+            jq '.["log-driver"]="journald"' "$dj" > "${dj}.tmp" && mv "${dj}.tmp" "$dj"
+        fi
+    else
+        install -d -m 755 /etc/docker
+        cat > "$dj" <<'JSON'
+{
+  "log-driver": "journald"
+}
+JSON
+    fi
+
+    python3 -m json.tool "$dj" >/dev/null 2>&1 || { echo "JSON невалиден!"; return 1; }
+    echo "daemon.json обновлён."
+    echo
+    echo "Дальше вручную (в окно обслуживания):"
+    echo "  systemctl restart docker"
+    echo "  cd <compose-dir> && docker compose up -d --force-recreate <service>"
+}
+
+# ---------- 10. journald limits ----------
+do_journald_limits() {
+    local jc="/etc/systemd/journald.conf"
+    [[ ! -f "$jc" ]] && { echo "$jc не найден."; return 1; }
+    local smu mrs
+    smu=$(ask "SystemMaxUse" "500M")
+    mrs=$(ask "MaxRetentionSec" "30d")
+    echo "Текущие значения:"
+    grep -E '^(SystemMaxUse|MaxRetentionSec)' "$jc" || echo "  (не заданы)"
+    confirm "Заменить на SystemMaxUse=$smu, MaxRetentionSec=$mrs?" || return 1
+
+    cp -a "$jc" "${jc}.bak.$(date +%Y%m%d-%H%M%S)"
+    local tmp; tmp=$(mktemp)
+    sed -E '/^[[:space:]]*SystemMaxUse[[:space:]]*=/d; /^[[:space:]]*MaxRetentionSec[[:space:]]*=/d' "$jc" > "$tmp"
+    awk -v smu="$smu" -v mrs="$mrs" '
+        BEGIN { done=0 }
+        /^\[Journal\]/ { print; print "SystemMaxUse=" smu; print "MaxRetentionSec=" mrs; done=1; next }
+        { print }
+        END { if (!done) { print ""; print "[Journal]"; print "SystemMaxUse=" smu; print "MaxRetentionSec=" mrs } }
+    ' "$tmp" > "${tmp}.new"
+    mv "${tmp}.new" "$jc"
+    rm -f "$tmp"
+
+    systemctl restart systemd-journald
+    echo "Применено."
+    systemd-analyze cat-config systemd/journald.conf | grep -iE 'SystemMaxUse|MaxRetentionSec' || true
+    journalctl --disk-usage || true
+}
+
+# ---------- 11. .env ----------
+do_secure_env() {
+    local paths p f count=0
+    paths=$(ask "Пути (через пробел)" "/var/www")
+    echo "ВНИМАНИЕ: .env станет root:root 600. Приложения,"
+    echo "читающие .env не от root (www-data и т.п.), могут сломаться."
+    confirm "Продолжить?" || return 1
+    for p in $paths; do
+        [[ -d "$p" ]] || { echo "  нет каталога: $p"; continue; }
+        while IFS= read -r -d '' f; do
+            chown root:root "$f"
+            chmod 600 "$f"
+            echo "  $f"
+            count=$((count+1))
+        done < <(find "$p" -maxdepth 5 -name '.env' -type f -print0 2>/dev/null)
+    done
+    echo "Обработано файлов: $count"
+}
+
+# ---------- 12. Быстрый набор ----------
+do_quick_all() {
+    ask_user || return 1
+    echo "Установлю sudoers для:     echo "Установлю sudoers для: logs, nginx, fail2ban, ufw, docker logs, crontab, authorized-keys (пункты 3–10)."logs, nginx, fail2ban, ufw, docker logs, crontab, authorized-keys (что доступно)."
+    confirm "Продолжить?" || return 1
+    do_sudoers_logs        || true
+    do_sudoers_nginx       || true
+    do_sudoers_fail2ban    || true
+    do_sudoers_ufw         || true
+    do_sudoers_docker_logs || true
+    do_sudoers_crontab     || true
+    do_authorized_keys     || true
+}
+
+# ---------- 13. Показать состояние ----------
+do_show() {
+    local u; u=$(ask "Имя пользователя" "$USERNAME")
+    USERNAME="$u"
+    echo "=== id $u ==="
+    id "$u" 2>&1 || true
+    echo
+    echo "=== sudo -l -U $u ==="
+    sudo -l -U "$u" 2>&1 || true
+    echo
+    echo "=== /etc/sudoers.d/*${u}* ==="
+    ls -l /etc/sudoers.d/*"$u"* 2>/dev/null || echo "  (нет файлов)"
+    echo
+    echo "=== authorized_keys ==="
+    if [[ -f "/home/$u/.ssh/authorized_keys" ]]; then
+        ls -l "/home/$u/.ssh/authorized_keys"
+        echo "  ключей: $(wc -l < "/home/$u/.ssh/authorized_keys")"
+        awk '{print "    " substr($0,1,80) "..."}' "/home/$u/.ssh/authorized_keys"
+    else
+        echo "  (файла нет)"
+    fi
+    echo
+    echo "=== /etc/docker/daemon.json ==="
+    [[ -f /etc/docker/daemon.json ]] && cat /etc/docker/daemon.json || echo "  (нет файла)"
+    echo
+    echo "=== journald limits ==="
+    grep -E '^(SystemMaxUse|MaxRetentionSec)' /etc/systemd/journald.conf 2>/dev/null || echo "  (не заданы)"
+    echo
+    echo "=== journald disk usage ==="
+    journalctl --disk-usage 2>/dev/null || true
+    echo
+    echo "=== authorized-keys-show ==="
+    if [[ -x /usr/local/bin/authorized-keys-show ]]; then
+        /usr/local/bin/authorized-keys-show 2>&1 | head -n 40 || true
+    else
+        echo "  (не установлен)"
+    fi
+}
+
+# ---------- 14. crontab ----------
+do_sudoers_crontab() {
+    ask_user || return 1
+    ensure_cmd crontab cron || { echo "crontab отсутствует — пункт пропущен."; return 1; }
+    local c; c=$(command -v crontab)
+    write_sudoers "${USERNAME}-crontab" \
+"$USERNAME ALL=(root) NOPASSWD: $c -l
+$USERNAME ALL=(root) NOPASSWD: $c -l -u *"
+}
+
+# ---------- 15. authorized_keys ----------
+do_authorized_keys() {
+    ask_user || return 1
+    local script="/usr/local/bin/authorized-keys-show"
+    cat > "$script" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+    [ -f "$f" ] || continue
+    echo "=== $f ==="
+    cat "$f"
+    echo
+done
+EOF
+    chmod 755 "$script"
+    echo "Установлен: $script"
+    write_sudoers "${USERNAME}-authorized-keys" \
+"$USERNAME ALL=(root) NOPASSWD: $script"
+}
+
+# ---------- main ----------
+need_root
+
+if ! command -v visudo >/dev/null 2>&1; then
+    echo "ERROR: visudo не найден (пакет sudo)."
+    echo "Установите: apt-get update && apt-get install -y sudo"
+    exit 1
+fi
+
+echo "Настройка read-only доступа для ИИ-агента (внешний VPS)."
+echo "Пользователь по умолчанию: $USERNAME"
+echo "Пакетный менеджер: $(detect_pkgmgr)"
+echo "AUTO_INSTALL=$AUTO_INSTALL  (1 = ставить пакеты без вопросов)"
+echo
+read -rp "Продолжить? (y/n): " yn
+[[ "$yn" == "y" || "$yn" == "Y" ]] || exit 0
+
+while true; do
+    clear
+    echo "==========================================================="
+    echo "  Agent Permissions — внешний VPS"
+    echo "  Пользователь: $USERNAME   AUTO_INSTALL=$AUTO_INSTALL"
+    echo "==========================================================="
+    echo
+    echo "  ── Подготовка ──────────────────────────────────────────"
+    echo "  D)  Проверить/установить базовые пакеты"
+    echo
+    echo "  ── Шаг 1. Пользователь ─────────────────────────────────"
+    echo "  1)  Создать/настроить пользователя + группы (adm, systemd-journal, users)"
+    echo "  2)  Добавить SSH-ключ в authorized_keys"
+    echo
+    echo "  ── Шаг 2. Права sudo (read-only) ────────────────────────"
+    echo "  3)  sudoers: логи (journalctl, ausearch, systemctl status/is-active)"
+    echo "  4)  sudoers: nginx -t"
+    echo "  5)  sudoers: fail2ban-client status"
+    echo "  6)  sudoers: ufw status"
+    echo "  7)  sudoers: docker logs *"
+    echo "  8)  sudoers: docker inspect <container>"
+    echo "  9)  sudoers: crontab -l -u *"
+    echo " 10)  sudoers: authorized-keys-show (все authorized_keys)"
+    echo
+    echo "  ── Шаг 3. Системные настройки ──────────────────────────"
+    echo " 11)  Docker → journald (правка /etc/docker/daemon.json)"
+    echo " 12)  journald limits (SystemMaxUse / MaxRetentionSec)"
+    echo " 13)  Защита .env (chmod 600 root:root)"
+    echo
+    echo "  ── Утилиты ─────────────────────────────────────────────"
+    echo " 14)  Быстрый набор: sudoers 3–10 (без user, SSH, journald)"
+    echo " 15)  Показать текущее состояние"
+    echo "  0)  Выход"
+    echo
+    read -rp "Выбор: " choice
+    echo
+    case "$choice" in
+        0)  echo "Выход."; exit 0 ;;
+        D|d) do_deps ;;
+        1)  do_user ;;
+        2)  do_ssh ;;
+        3)  do_sudoers_logs ;;
+        4)  do_sudoers_nginx ;;
+        5)  do_sudoers_fail2ban ;;
+        6)  do_sudoers_ufw ;;
+        7)  do_sudoers_docker_logs ;;
+        8)  do_sudoers_docker_inspect ;;
+        9)  do_sudoers_crontab ;;
+        10) do_authorized_keys ;;
+        11) do_docker_journald ;;
+        12) do_journald_limits ;;
+        13) do_secure_env ;;
+        14) do_quick_all ;;
+        15) do_show ;;
+        *)  echo "Неверный выбор."; sleep 1; continue ;;
+    esac
+    echo
+    pause
+done
